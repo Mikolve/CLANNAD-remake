@@ -62,9 +62,31 @@ jobs:
           cargo --version
           node -e 'if (Number(process.versions.node.split(".")[0]) < 18) process.exit(1)'
           python3 -c 'import tomllib'
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            brew install ffmpeg
+
+          # Install FFmpeg with full codec support, including libvorbis.
+          if ! brew list --versions ffmpeg-full >/dev/null 2>&1; then
+            brew install ffmpeg-full
           fi
+
+          # Prefer the keg-only full build in this step and subsequent steps.
+          FFMPEG_BIN="$(brew --prefix ffmpeg-full)/bin"
+          test -x "$FFMPEG_BIN/ffmpeg"
+          test -x "$FFMPEG_BIN/ffprobe"
+          export PATH="$FFMPEG_BIN:$PATH"
+          echo "$FFMPEG_BIN" >> "$GITHUB_PATH"
+          hash -r
+
+          # Fail early if the required encoder is unavailable.
+          command -v ffmpeg
+          command -v ffprobe
+          ffmpeg -version
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/ffmpeg-encoders.txt"
+          grep -w libvorbis "$RUNNER_TEMP/ffmpeg-encoders.txt"
+          ffmpeg -nostdin -v error \
+            -f lavfi -i anullsrc=r=48000:cl=stereo \
+            -t 1 -c:a libvorbis -q:a 6 \
+            -f ogg -y /dev/null
+          echo "FFmpeg libvorbis encoding test passed."
           df -h .
 
       - name: Build native executable
