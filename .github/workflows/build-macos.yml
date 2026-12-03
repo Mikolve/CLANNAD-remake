@@ -1,0 +1,133 @@
+name: Build CLANNAD for macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Mac architecture: macos-15 = Apple Silicon; macos-15-intel = Intel'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+        default: macos-15
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_OFFLINE: 'false'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Checkout macOS source from this fork
+        uses: actions/checkout@v7
+        with:
+          ref: macos_platform
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/assets/direction/opening-*-v5.json
+            !/assets/story/opening-*-v5.json
+            /assets/direction/opening-school-ending-complete-v5.json
+            /assets/direction/opening-after90-complete-v5.json
+            /assets/direction/opening-after89-complete-v5.json
+            /assets/story/opening-school-ending-complete-v5.json
+
+      - name: Check source and install tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          git rev-parse HEAD
+          df -h .
+          du -sh assets .git
+          for p in Cargo.toml Cargo.lock build.rs assets/story/timeline.json assets/art/chapter-layout.tsv assets/cinematics/memories/frames.txt; do
+            test -s "$p" || { echo "Missing source or asset: $p"; exit 1; }
+          done
+          xcode-select -p
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+          node -e 'if (Number(process.versions.node.split(".")[0]) < 18) process.exit(1)'
+          python3 -c 'import tomllib'
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          df -h .
+
+      - name: Build native executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin clannad-remake --jobs 1
+          test -x target/release/clannad-remake
+          file target/release/clannad-remake
+          df -h .
+
+      - name: Create and sign application bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/CLANNAD.app/Contents/MacOS bundle/licenses
+          mv target/release/clannad-remake bundle/CLANNAD.app/Contents/MacOS/clannad-remake
+          # Only clear compiler intermediates in this disposable cloud runner.
+          rm -rf -- "$CARGO_TARGET_DIR"
+          cp assets/fonts/OFL.txt bundle/licenses/FONT-LICENSE.txt
+          cp assets/branding/staff/OFL-Allura.txt bundle/licenses/ALLURA-LICENSE.txt
+          cp packaging/licenses/Noto-CJK-NOTICE.txt bundle/licenses/NOTO-CJK-LICENSE.txt
+          git rev-parse HEAD > bundle/SOURCE-COMMIT.txt
+          python3 - <<'PY'
+          import plistlib, tomllib
+          from pathlib import Path
+          package = tomllib.loads(Path('Cargo.toml').read_text())['package']
+          version = package['version']
+          major, minor, patch = map(int, version.split('.'))
+          info = dict(CFBundleName='CLANNAD',
+                      CFBundleDisplayName='CLANNAD 春日坂道',
+                      CFBundleExecutable='clannad-remake',
+                      CFBundleIdentifier='org.springhill.clannad-remake',
+                      CFBundlePackageType='APPL',
+                      CFBundleShortVersionString=version,
+                      CFBundleVersion=str(major*10000+minor*100+patch),
+                      NSHighResolutionCapable=True)
+          with open('bundle/CLANNAD.app/Contents/Info.plist', 'wb') as stream:
+              plistlib.dump(info, stream)
+          PY
+          chmod 755 bundle/CLANNAD.app/Contents/MacOS/clannad-remake
+          codesign --force --sign - bundle/CLANNAD.app
+          codesign --verify --strict --verbose=2 bundle/CLANNAD.app
+          df -h .
+
+      - name: Compress into release-size volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          # Stream compression to avoid creating another full-size archive.
+          tar -C bundle -cf - CLANNAD.app licenses SOURCE-COMMIT.txt | gzip -1 | split -b 1900m -a 3 - "packages/CLANNAD-macos-$(uname -m).tar.gz.part-"
+          cd packages
+          shasum -a 256 CLANNAD-macos-*.tar.gz.part-* > SHA256SUMS.txt
+          ls -lh
+
+      - name: Save files in an unpublished Release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="macos-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          commit=$(git rev-parse HEAD)
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$commit" --title "CLANNAD macOS $(uname -m) - build ${GITHUB_RUN_ID}" --notes "Personal test build. Source: $commit. Ad-hoc signed; not notarized. Download all tar.gz.part-* files and SHA256SUMS.txt. Verify checksums before extracting. Do not publish without the necessary rights."
+          gh release upload "$tag" packages/* --repo "$GITHUB_REPOSITORY"
+          echo "### Download the draft in your repository's Releases" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases" >> "$GITHUB_STEP_SUMMARY"
