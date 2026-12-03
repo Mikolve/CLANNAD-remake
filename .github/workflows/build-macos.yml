@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Mac architecture: macos-15 = Apple Silicon; macos-15-intel = Intel'
+        description: 'macOS Runner (macos-15/26 = Apple Silicon; -intel = Intel)'
         type: choice
         options:
           - macos-15
@@ -12,6 +12,11 @@ on:
           - macos-26
           - macos-26-intel
         default: macos-15
+        required: true
+      use_cache:
+        description: 'Restore and save Cargo dependency caches (disable for a clean build)'
+        type: boolean
+        default: true
         required: true
 
 permissions:
@@ -89,21 +94,158 @@ jobs:
           echo "FFmpeg libvorbis encoding test passed."
           df -h .
 
+      # Compute a compatible cache family after checkout and toolchain installation.
+      - name: Compute Cargo cache keys
+        id: cache_keys
+        if: ${{ inputs.use_cache }}
+        continue-on-error: true
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          toolchain=$( {
+            rustc -vV
+            cargo -V
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            sw_vers -productVersion
+            printf '%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "$CARGO_PROFILE_RELEASE_LTO" "$CARGO_INCREMENTAL"
+            if [ -f .cargo/config.toml ]; then shasum -a 256 .cargo/config.toml; fi
+            if [ -f .cargo/config ]; then shasum -a 256 .cargo/config; fi
+          } | shasum -a 256 | cut -c1-24 )
+          manifests=$(shasum -a 256 Cargo.lock Cargo.toml | shasum -a 256 | cut -c1-24)
+          downloads_prefix="clannad-cargo-downloads-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
+          target_prefix="clannad-cargo-release-v1-${RUNNER_LABEL}-${RUNNER_ARCH}-${toolchain}-${manifests}-"
+          suffix="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "downloads_prefix=$downloads_prefix"
+            echo "downloads_match_prefix=${downloads_prefix}${RUNNER_LABEL}-${toolchain}-${manifests}-"
+            echo "downloads_key=${downloads_prefix}${RUNNER_LABEL}-${toolchain}-${manifests}-${suffix}"
+            echo "target_prefix=$target_prefix"
+            echo "target_key=${target_prefix}${suffix}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo download cache
+        id: restore_downloads
+        if: ${{ inputs.use_cache && steps.cache_keys.outcome == 'success' }}
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: ${{ steps.cache_keys.outputs.downloads_key }}
+          restore-keys: |
+            ${{ steps.cache_keys.outputs.downloads_match_prefix }}
+            ${{ steps.cache_keys.outputs.downloads_prefix }}
+
+      - name: Restore compiled Rust dependencies
+        id: restore_target
+        if: ${{ inputs.use_cache && steps.cache_keys.outcome == 'success' }}
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          path: target/release
+          key: ${{ steps.cache_keys.outputs.target_key }}
+          restore-keys: |
+            ${{ steps.cache_keys.outputs.target_prefix }}
+
       - name: Build native executable
+        id: native_build
         shell: bash
         run: |
           set -euo pipefail
           cargo build --release --locked --bin clannad-remake --jobs 1
           test -x target/release/clannad-remake
           file target/release/clannad-remake
+          # Move the successful executable outside target before pruning the cache.
+          mkdir -p bundle/CLANNAD.app/Contents/MacOS
+          mv target/release/clannad-remake bundle/CLANNAD.app/Contents/MacOS/clannad-remake
           df -h .
+
+      # Save caches before the bundle step removes the disposable target directory.
+      # A new key per run/attempt allows a partially built cache to grow on retries.
+      - name: Save Cargo downloads (including after build failure)
+        if: ${{ !cancelled() && inputs.use_cache && steps.cache_keys.outcome == 'success' && (steps.native_build.outcome == 'success' || steps.native_build.outcome == 'failure') }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: ${{ steps.cache_keys.outputs.downloads_key }}
+
+      - name: Prepare dependency-only build cache
+        id: prepare_target_cache
+        if: ${{ !cancelled() && inputs.use_cache && steps.cache_keys.outcome == 'success' && (steps.native_build.outcome == 'success' || steps.native_build.outcome == 'failure') }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "$CARGO_TARGET_DIR/release" ]; then
+            echo 'No release build directory to cache.'
+            exit 0
+          fi
+
+          # The game embeds large assets. Keep only dependency artifacts, not
+          # the game executable, generated movie/audio data or workspace outputs.
+          cargo clean --release -p clannad-remake
+          release_dir="$CARGO_TARGET_DIR/release"
+          if [ ! -d "$release_dir" ]; then
+            exit 0
+          fi
+          for p in "$release_dir"/clannad-remake* \
+                   "$release_dir"/deps/clannad_remake* \
+                   "$release_dir"/deps/libclannad_remake* \
+                   "$release_dir"/deps/clannad-remake* \
+                   "$release_dir"/build/clannad-remake-* \
+                   "$release_dir"/build/clannad_remake-* \
+                   "$release_dir"/.fingerprint/clannad-remake-* \
+                   "$release_dir"/.fingerprint/clannad_remake-* \
+                   "$release_dir"/incremental; do
+            if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p"; fi
+          done
+
+          # Conservative uncompressed-size limit; download cache is separate.
+          size_kib=$(du -sk "$release_dir" | awk '{print $1}')
+          echo "Dependency cache size: ${size_kib} KiB"
+          if [ "$size_kib" -gt 5242880 ]; then
+            echo '::warning::Dependency cache exceeds 5 GiB; skipping its upload.'
+            exit 0
+          fi
+          if [ ! -d "$release_dir/deps" ]; then
+            echo 'No compiled dependencies to cache.'
+            exit 0
+          fi
+          # Flush filesystem caches as a precaution for macOS archive creation.
+          sync
+          echo 'save=true' >> "$GITHUB_OUTPUT"
+
+      - name: Save compiled dependencies (including after build failure)
+        if: ${{ !cancelled() && inputs.use_cache && steps.prepare_target_cache.outcome == 'success' && steps.prepare_target_cache.outputs.save == 'true' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        timeout-minutes: 20
+        with:
+          path: target/release
+          key: ${{ steps.cache_keys.outputs.target_key }}
 
       - name: Create and sign application bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p bundle/CLANNAD.app/Contents/MacOS bundle/licenses
-          mv target/release/clannad-remake bundle/CLANNAD.app/Contents/MacOS/clannad-remake
+          mkdir -p bundle/licenses
+          test -x bundle/CLANNAD.app/Contents/MacOS/clannad-remake
           # Only clear compiler intermediates in this disposable cloud runner.
           rm -rf -- "$CARGO_TARGET_DIR"
           cp assets/fonts/OFL.txt bundle/licenses/FONT-LICENSE.txt
