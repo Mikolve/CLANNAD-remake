@@ -161,23 +161,85 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin clannad-remake --jobs 1
-          test -x target/release/clannad-remake
-          file target/release/clannad-remake
-          # Move the successful executable outside target before pruning the cache.
-          mkdir -p bundle/CLANNAD.app/Contents/MacOS
-          mv target/release/clannad-remake bundle/CLANNAD.app/Contents/MacOS/clannad-remake
-          # Stage generated external bytes before cargo clean removes OUT_DIR.
-          mkdir -p bundle/CLANNAD.app/Contents/Resources
-          shopt -s nullglob
-          packs=(target/release/build/clannad-remake-*/out/clannad-assets.pack)
-          if [ "${#packs[@]}" -ne 1 ]; then
-            echo "Expected one macOS asset pack; found ${#packs[@]}" >&2
-            exit 1
+          # Cargo's internal build-dir layout is not a stable interface.
+          messages="$RUNNER_TEMP/clannad-cargo-messages.jsonl"
+          if cargo build --release --locked --bin clannad-remake --jobs 1 --message-format=json > "$messages"; then
+            build_status=0
+          else
+            build_status=$?
           fi
-          test -s "${packs[0]}"
-          mv "${packs[0]}" bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
-          chmod 444 bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
+          python3 - "$messages" "$build_status" <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          messages, status = Path(sys.argv[1]), int(sys.argv[2])
+          records = []
+          for line in messages.open(encoding="utf-8"):
+              try:
+                  record = json.loads(line)
+              except json.JSONDecodeError:
+                  print(line, end="")
+                  continue
+              if not isinstance(record, dict):
+                  continue
+              records.append(record)
+              if record.get("reason") == "compiler-message":
+                  msg = record.get("message", {})
+                  print(msg.get("rendered") or msg.get("message", ""), end="\n")
+          if status:
+              raise SystemExit(status)
+          if not any(r.get("reason") == "build-finished" and r.get("success") is True for r in records):
+              raise SystemExit("Cargo did not report a successful build")
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True))
+          manifest = Path("Cargo.toml").resolve()
+          ids = [p["id"] for p in metadata["packages"]
+                 if p["name"] == "clannad-remake" and Path(p["manifest_path"]).resolve() == manifest]
+          if len(ids) != 1:
+              raise SystemExit(f"Expected one root CLANNAD package, found {len(ids)}")
+          package_id = ids[0]
+          out_dirs = {Path(r["out_dir"]).resolve() for r in records
+                      if r.get("reason") == "build-script-executed" and r.get("package_id") == package_id
+                      and r.get("out_dir")}
+          executables = {Path(r["executable"]).resolve() for r in records
+                         if r.get("reason") == "compiler-artifact" and r.get("package_id") == package_id
+                         and r.get("target", {}).get("name") == "clannad-remake"
+                         and "bin" in r.get("target", {}).get("kind", []) and r.get("executable")}
+          if len(out_dirs) != 1 or len(executables) != 1:
+              raise SystemExit(f"Ambiguous build outputs: OUT_DIR={out_dirs}, executable={executables}")
+          out_dir = next(iter(out_dirs))
+          exe = next(iter(executables))
+          pack = out_dir / "clannad-assets.pack"
+          print(f"Cargo OUT_DIR: {out_dir}")
+          print(f"Native executable: {exe}")
+          print(f"Asset pack: {pack}")
+          if not exe.is_file() or not os.access(exe, os.X_OK):
+              raise SystemExit("Native executable missing or not executable")
+          if not pack.is_file():
+              raise SystemExit(f"Asset pack missing at Cargo-reported path: {pack}")
+          size_text = (out_dir / "asset_pack_size.rs").read_text(encoding="utf-8")
+          match = re.search(r"const\s+PACK_LEN\s*:\s*usize\s*=\s*(\d+)\s*;", size_text)
+          if not match or int(match.group(1)) <= 0 or pack.stat().st_size != int(match.group(1)):
+              raise SystemExit("Asset pack size does not match generated PACK_LEN")
+          print(f"Verified asset pack: {pack.stat().st_size} bytes")
+          app = Path("bundle/CLANNAD.app/Contents")
+          bin_dst = app / "MacOS/clannad-remake"
+          pack_dst = app / "Resources/clannad-assets.pack"
+          for dst in (bin_dst, pack_dst):
+              if dst.exists():
+                  raise SystemExit(f"Refusing to overwrite an existing bundle file: {dst}")
+              dst.parent.mkdir(parents=True, exist_ok=True)
+          shutil.move(str(exe), str(bin_dst))
+          shutil.move(str(pack), str(pack_dst))
+          pack_dst.chmod(0o444)
+          subprocess.run(["file", str(bin_dst)], check=True)
+          print("Native executable and verified resource pack staged successfully.")
+          PY
           du -h bundle/CLANNAD.app/Contents/MacOS/clannad-remake bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
           df -h .
 
@@ -220,6 +282,7 @@ jobs:
                    "$release_dir"/deps/clannad_remake* \
                    "$release_dir"/deps/libclannad_remake* \
                    "$release_dir"/deps/clannad-remake* \
+                   "$release_dir"/build/clannad-remake \
                    "$release_dir"/build/clannad-remake-* \
                    "$release_dir"/build/clannad_remake-* \
                    "$release_dir"/.fingerprint/clannad-remake-* \
@@ -235,8 +298,17 @@ jobs:
             echo '::warning::Dependency cache exceeds 5 GiB; skipping its upload.'
             exit 0
           fi
-          if [ ! -d "$release_dir/deps" ]; then
+          # Cargo 1.100+ stores intermediate libraries inside build/<pkg>/<hash>.
+          # Detect dependency artifacts without assuming the old deps/ layout.
+          dependency=$(find "$release_dir" -type f \( -name '*.rlib' -o -name '*.rmeta' \) -print -quit)
+          if [ -z "$dependency" ]; then
             echo 'No compiled dependencies to cache.'
+            exit 0
+          fi
+          # Never cache generated multi-GB game assets, even if Cargo clean changes.
+          leftover=$(find "$release_dir" -type f -name 'clannad-assets.pack*' -print -quit)
+          if [ -n "$leftover" ]; then
+            echo '::warning::Game resource pack remains in target; skipping cache upload.'
             exit 0
           fi
           # Flush filesystem caches as a precaution for macOS archive creation.
