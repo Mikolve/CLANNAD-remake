@@ -367,7 +367,7 @@ fn main() {
             [0., 0., 1280., 720.]
         };
         let embedded_bytes = embedded.slice(file);
-        source.push_str(&format!("Art {{resource:{resource:?},texture:{},path:{path:?},bytes:{embedded_bytes},size:[{width}.,{height}.],sprite_rect:{rect:?}}},\n", i+17));
+        source.push_str(&format!("Art {{resource:{resource:?},texture:{},path:{path:?},bytes: {embedded_bytes},size:[{width}.,{height}.],sprite_rect:{rect:?}}},\n", i+17));
     }
     source.push_str(
         r#"];
