@@ -1,0 +1,163 @@
+name: Repackage CLANNAD macOS DMG as 7z
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repackage-clannad-release-468957792
+  cancel-in-progress: false
+
+jobs:
+  repackage:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_ID: '468957792'
+      LC_ALL: C
+    steps:
+      - name: Download and verify original Release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/clannad-dmg-repack"
+          mkdir -p "$work/input" "$work/output"
+          cd "$work"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > release.json
+          jq -e '.draft == true and .tag_name == "macos-build-47299720020-1"' release.json > /dev/null
+          command -v 7zz >/dev/null || brew install sevenzip
+          df -h .
+          cd input
+          for name in CLANNAD-macos-arm64.tar.gz.part-{aaa,aab,aac} SHA256SUMS.txt; do
+            id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .id' ../release.json)
+            echo "Downloading $name (asset $id)"
+            curl --fail --silent --show-error --location --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/octet-stream' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -o "$name"
+          done
+          shasum -a 256 -c SHA256SUMS.txt
+          df -h .
+
+      - name: Create and verify a drag-to-install DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/clannad-dmg-repack"
+          parts=(input/CLANNAD-macos-arm64.tar.gz.part-{aaa,aab,aac})
+          mount_dir="$PWD/mount"
+          sparse="$PWD/CLANNAD.sparseimage"
+          dmg="$PWD/CLANNAD-macos-arm64.dmg"
+          mounted=0
+          cleanup() {
+            if [ "$mounted" -eq 1 ]; then
+              hdiutil detach "$mount_dir" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          # Measure the uncompressed tar stream without saving a second archive.
+          raw_bytes=$(cat "${parts[@]}" | gzip -dc | wc -c | tr -d '[:space:]')
+          test "$raw_bytes" -gt 0
+          # Allow room for filesystem metadata and the Applications link.
+          size_mib=$(( (raw_bytes + 1048575) / 1048576 + raw_bytes / 10485760 + 512 ))
+          echo "Uncompressed tar: $raw_bytes bytes; virtual image capacity: $size_mib MiB"
+          hdiutil create -type SPARSE -fs HFS+ -size "${size_mib}m" \
+            -volname CLANNAD "$sparse"
+          mkdir -p "$mount_dir"
+          hdiutil attach "$sparse" -nobrowse -owners off -mountpoint "$mount_dir"
+          mounted=1
+
+          # Extract directly into the disk image to avoid a separate APP copy.
+          cat "${parts[@]}" | tar -xzpf - -C "$mount_dir"
+          test -x "$mount_dir/CLANNAD.app/Contents/MacOS/clannad-remake"
+          test -s "$mount_dir/CLANNAD.app/Contents/Resources/clannad-assets.pack"
+          test -d "$mount_dir/licenses"
+          test -s "$mount_dir/SOURCE-COMMIT.txt"
+          ln -s /Applications "$mount_dir/Applications"
+          codesign --verify --strict --verbose=2 "$mount_dir/CLANNAD.app"
+          sync
+          hdiutil detach "$mount_dir"
+          mounted=0
+
+          # Remove ONLY the temporary downloads on the cloud runner.
+          rm -f "${parts[@]}"
+          df -h .
+          hdiutil convert "$sparse" -format UDZO -imagekey zlib-level=6 -o "$dmg"
+          test -s "$dmg"
+          # Remove the writable intermediate before building 7z volumes.
+          rm -f "$sparse"
+          hdiutil verify "$dmg"
+          mkdir -p "$mount_dir"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
+          mounted=1
+          test -x "$mount_dir/CLANNAD.app/Contents/MacOS/clannad-remake"
+          test -s "$mount_dir/CLANNAD.app/Contents/Resources/clannad-assets.pack"
+          test -d "$mount_dir/licenses"
+          test -s "$mount_dir/SOURCE-COMMIT.txt"
+          test "$(readlink "$mount_dir/Applications")" = /Applications
+          codesign --verify --strict --verbose=2 "$mount_dir/CLANNAD.app"
+          hdiutil detach "$mount_dir"
+          mounted=0
+          ls -lh "$dmg"
+          df -h .
+
+      - name: Package only the DMG into native 7z volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/clannad-dmg-repack"
+          dmg=CLANNAD-macos-arm64.dmg
+          archive="output/$dmg.7z"
+          # UDZO is already compressed. Store it in native 7z volumes to avoid
+          # spending CPU and memory compressing the same data twice.
+          7zz a -t7z -mx=0 -v1900m "$archive" "$dmg"
+          7zz t "$archive.001"
+          # Verify the DMG round trip without writing another full-size copy.
+          original_sha=$(shasum -a 256 "$dmg" | awk '{print $1}')
+          recovered_sha=$(7zz x -so "$archive.001" "$dmg" | shasum -a 256 | awk '{print $1}')
+          test "$original_sha" = "$recovered_sha"
+          printf '%s\n' "Verified extracted DMG SHA256: $original_sha"
+          rm -f "$dmg"
+          cd output
+          shasum -a 256 CLANNAD-macos-arm64.dmg.7z.* > SHA256SUMS-dmg-7z.txt
+          ls -lh
+          df -h .
+
+      - name: Upload verified DMG volumes to the same draft Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/clannad-dmg-repack/output"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > ../release-current.json
+          jq -e '.draft == true and .tag_name == "macos-build-47299720020-1"' ../release-current.json > /dev/null
+          upload_url=$(jq -er '.upload_url | split("{")[0]' ../release-current.json)
+          # Never replace existing Release assets; check all names before uploading.
+          for f in CLANNAD-macos-arm64.dmg.7z.* SHA256SUMS-dmg-7z.txt; do
+            if jq -e --arg name "$f" 'any(.assets[]; .name == $name)' ../release-current.json > /dev/null; then
+              echo "Asset already exists: $f. No files overwritten."
+              exit 1
+            fi
+          done
+          for f in CLANNAD-macos-arm64.dmg.7z.* SHA256SUMS-dmg-7z.txt; do
+            echo "Uploading $f"
+            curl --fail --silent --show-error --request POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'Content-Type: application/octet-stream' \
+              --upload-file "$f" "$upload_url?name=$f" > ../uploaded.json
+            jq -e --arg name "$f" '.name == $name and .state == "uploaded"' ../uploaded.json > /dev/null
+            local_sha=$(shasum -a 256 "$f" | awk '{print $1}')
+            jq -e --arg digest "sha256:$local_sha" '.digest == $digest' ../uploaded.json > /dev/null
+          done
+          {
+            echo '### DMG in 7z volumes: completed'
+            echo 'Download all CLANNAD-macos-arm64.dmg.7z.* volumes and SHA256SUMS-dmg-7z.txt.'
+            echo 'Extract .001 with 7-Zip to obtain CLANNAD-macos-arm64.dmg. Open the DMG on macOS and drag CLANNAD.app to Applications.'
+            echo 'Original assets retained. Release remains a draft. App is ad-hoc signed, not notarized.'
+            jq -r '.html_url' ../release-current.json
+          } >> "$GITHUB_STEP_SUMMARY"
