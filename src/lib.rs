@@ -1,3 +1,8 @@
+#[cfg(target_os = "macos")]
+extern crate self as clannad_remake;
+#[cfg(target_os = "macos")]
+pub mod asset_pack;
+
 pub mod profile;
 pub mod captions;
 pub mod movies;

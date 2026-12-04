@@ -318,6 +318,7 @@ dependencies = [
  "directories",
  "glyphon",
  "image",
+ "memmap2",
  "pollster",
  "rodio",
  "serde",

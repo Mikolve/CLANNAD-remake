@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env, fs,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -9,13 +10,23 @@ use std::{
 /// They remain read-only data in the executable, with the same slice API.
 struct EmbeddedBytes {
     native: bool,
+    pack: Option<BufWriter<fs::File>>,
+    pack_size: u64,
     assembly: String,
     files: Vec<PathBuf>,
     expressions: HashMap<PathBuf, String>,
 }
 impl EmbeddedBytes {
     fn new() -> Self {
+        let external = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+        let pack = external.then(|| {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            BufWriter::new(fs::File::create(out.join("clannad-assets.pack.tmp"))
+                .expect("create external macOS asset pack"))
+        });
         Self {
+            pack,
+            pack_size: 0,
             native: env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
                 && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
                 && env::var("HOST") == env::var("TARGET"),
@@ -25,6 +36,21 @@ impl EmbeddedBytes {
         }
     }
     fn slice(&mut self, path: &Path) -> String {
+        if let Some(pack) = self.pack.as_mut() {
+            let path = path.canonicalize().expect("asset path");
+            if let Some(expression) = self.expressions.get(&path) {
+                return expression.clone();
+            }
+            let mut file = fs::File::open(&path).expect("open external asset");
+            let expected = file.metadata().expect("asset metadata").len();
+            let size = io::copy(&mut file, pack).expect("write external asset");
+            assert_eq!(size, expected, "asset changed during build");
+            let offset = self.pack_size;
+            self.pack_size = offset.checked_add(size).expect("asset pack overflow");
+            let expression = format!("::clannad_remake::asset_pack::bytes({offset}, {size})");
+            self.expressions.insert(path, expression.clone());
+            return expression;
+        }
         if !self.native {
             return format!("include_bytes!({path:?})");
         }
@@ -46,6 +72,18 @@ impl EmbeddedBytes {
         expression
     }
     fn finish(mut self) {
+        if let Some(mut pack) = self.pack.take() {
+            pack.flush().expect("flush external assets");
+            drop(pack);
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            fs::rename(out.join("clannad-assets.pack.tmp"), out.join("clannad-assets.pack"))
+                .expect("publish complete external resource pack");
+            fs::write(out.join("asset_pack_size.rs"),
+                format!("const PACK_LEN: usize = {};\n", self.pack_size))
+                .expect("write pack size");
+            println!("cargo:warning=macOS external asset pack: {} bytes", self.pack_size);
+            return;
+        }
         if !self.native {
             return;
         }
@@ -96,6 +134,43 @@ impl EmbeddedBytes {
         println!("cargo:rustc-link-lib=static=clannad_bytes");
     }
 }
+
+fn external_tables(source: String) -> String {
+    let tables = [
+        ("static VOICE_ASSETS: &[(&str, &[u8])] = &[", "static VOICE_ASSETS: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static CHAPTER_ART: &[Art] = &[", "pub static CHAPTER_ART: std::sync::LazyLock<Vec<Art>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static OP00_FRAMES: &[(usize,&[u8])] = &[", "pub static OP00_FRAMES: std::sync::LazyLock<Vec<(usize, &'static [u8])>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static SZZC_CANONICAL_FRAMES: &[(usize,&[u8])] = &[", "pub static SZZC_CANONICAL_FRAMES: std::sync::LazyLock<Vec<(usize, &'static [u8])>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static SZZC_FRAMES: &[(usize,&[u8])] = &[", "pub static SZZC_FRAMES: std::sync::LazyLock<Vec<(usize, &'static [u8])>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static TV_ENDING_BANKS: &[&[u8]] = &[", "pub static TV_ENDING_BANKS: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| vec!["),
+        ("pub static MUSIC_ASSETS: &[(&str,&[u8])] = &[", "pub static MUSIC_ASSETS: std::sync::LazyLock<Vec<(&'static str, &'static [u8])>> = std::sync::LazyLock::new(|| vec!["),
+    ];
+    let mut output = String::new();
+    let mut inside = false;
+    let mut replaced = 0;
+    for line in source.lines() {
+        if let Some((_, new)) = tables.iter().find(|(old, _)| line == *old) {
+            assert!(!inside, "nested generated asset table");
+            output.push_str(new);
+            inside = true;
+            replaced += 1;
+        } else if inside && line == "];" {
+            output.push_str("]);");
+            inside = false;
+        } else if let Some(value) = line.strip_prefix("pub static TV_ENDING_SIZES: &[u8] = ") {
+            let value = value.strip_suffix(';').expect("TV ending sizes terminator");
+            output.push_str(&format!("pub static TV_ENDING_SIZES: std::sync::LazyLock<&'static [u8]> = std::sync::LazyLock::new(|| {value});"));
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    assert!(!inside, "unterminated generated asset table");
+    let expected = if source.contains("VOICE_ASSETS") { 1 } else { 6 };
+    assert_eq!(replaced, expected, "generated asset declarations changed");
+    output
+}
+
 fn main() {
     let base = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     for input in ["assets/ui/timeline", "assets/story/timeline.json", "assets/story/opening.json",
@@ -143,7 +218,7 @@ fn main() {
     source.push_str("_=>None}}\n");
     fs::write(
         PathBuf::from(env::var("OUT_DIR").unwrap()).join("voice_assets.rs"),
-        source,
+        if embedded.pack.is_some() { external_tables(source) } else { source },
     )
     .unwrap();
     let mut arts = Vec::new();
@@ -383,9 +458,12 @@ pub fn art(resource:&str)->Option<&'static Art>{
         }
     }
     source.push_str("];\npub fn music_bytes(resource:&str)->Option<&'static [u8]>{MUSIC_ASSETS.iter().find(|(id,_)|*id==resource).map(|(_,bytes)|*bytes)}\n");
+    source.push_str(&format!(
+        "pub const CHAPTER_ART_COUNT: usize = {};\npub const OP00_FRAME_COUNT: usize = {};\npub const SZZC_CANONICAL_FRAME_COUNT: usize = {};\n",
+        arts.len(), movie_frames.len(), canonical.len()));
     fs::write(
         PathBuf::from(env::var("OUT_DIR").unwrap()).join("chapter_assets.rs"),
-        source,
+        if embedded.pack.is_some() { external_tables(source) } else { source },
     )
     .unwrap();
     embedded.finish();

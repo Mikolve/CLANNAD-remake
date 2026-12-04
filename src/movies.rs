@@ -1,8 +1,8 @@
 //! Offline-decoded original films; repeated memory frames share their texture.
 pub fn frames(resource: &str) -> &'static [(usize, &'static [u8])] {
     match resource {
-        "OP00" => crate::assets::OP00_FRAMES,
-        "SZZC" => crate::assets::SZZC_FRAMES,
+        "OP00" => &crate::assets::OP00_FRAMES[..],
+        "SZZC" => &crate::assets::SZZC_FRAMES[..],
         _ => &[],
     }
 }

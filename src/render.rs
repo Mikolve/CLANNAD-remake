@@ -25,7 +25,7 @@ pub const TITLE_COPYRIGHT_TEXTURE: usize = 14;
 pub const TITLE_BACKGROUND_ASSET: &str = "assets/art/title-v1/grove.png";
 // Keep UI art after the generated chapter and opening sequence indices.
 pub const STAFF_ALBUM_TEXTURE: usize =
-    17 + clannad_remake::assets::CHAPTER_ART.len() + clannad_remake::assets::OP00_FRAMES.len() + clannad_remake::assets::SZZC_CANONICAL_FRAMES.len() + clannad_remake::credits::PHOTO_COUNT;
+    17 + clannad_remake::assets::CHAPTER_ART_COUNT + clannad_remake::assets::OP00_FRAME_COUNT + clannad_remake::assets::SZZC_CANONICAL_FRAME_COUNT + clannad_remake::credits::PHOTO_COUNT;
 pub const STAFF_ORNAMENTS_TEXTURE: usize = STAFF_ALBUM_TEXTURE + 1;
 pub const STAFF_DEDICATION_TEXTURE: usize = STAFF_ALBUM_TEXTURE + 2;
 pub const TITLE_LETTERS_TEXTURE: usize = STAFF_DEDICATION_TEXTURE + 1;
