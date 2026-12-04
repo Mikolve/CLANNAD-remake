@@ -167,6 +167,18 @@ jobs:
           # Move the successful executable outside target before pruning the cache.
           mkdir -p bundle/CLANNAD.app/Contents/MacOS
           mv target/release/clannad-remake bundle/CLANNAD.app/Contents/MacOS/clannad-remake
+          # Stage generated external bytes before cargo clean removes OUT_DIR.
+          mkdir -p bundle/CLANNAD.app/Contents/Resources
+          shopt -s nullglob
+          packs=(target/release/build/clannad-remake-*/out/clannad-assets.pack)
+          if [ "${#packs[@]}" -ne 1 ]; then
+            echo "Expected one macOS asset pack; found ${#packs[@]}" >&2
+            exit 1
+          fi
+          test -s "${packs[0]}"
+          mv "${packs[0]}" bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
+          chmod 444 bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
+          du -h bundle/CLANNAD.app/Contents/MacOS/clannad-remake bundle/CLANNAD.app/Contents/Resources/clannad-assets.pack
           df -h .
 
       # Save caches before the bundle step removes the disposable target directory.
